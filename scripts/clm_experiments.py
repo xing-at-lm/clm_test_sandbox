@@ -2037,13 +2037,16 @@ def _strongest_peaks(wavelength_nm, power_dbm, count=16, floor_db=10.0):
     return wavelength_nm[chosen], power_dbm[chosen]
 
 
-def load_clm_to_OSA_OPM_loss(cfg):
-    """Return fitted 2x2 coupler path losses for OSA and OPM ports."""
+def load_clm_to_OSA_OPM_loss(cfg, cal_source="keysight_tls"):
+    """Return 2x2 coupler path losses for OSA and OPM ports.
+
+    cal_source is 'luna' or 'keysight_tls', passed to coupler_insertion_loss_db.
+    """
     result = {
-        "clm_osa_loss_A": c3db_loss(WAVELENGTH_GRID_NM_A)[cfg["two-by-two-coupler"]["A-OSA"]],
-        "clm_osa_loss_B": c3db_loss(WAVELENGTH_GRID_NM_B)[cfg["two-by-two-coupler"]["B-OSA"]],
-        "clm_opm_loss_A": c3db_loss(WAVELENGTH_GRID_NM_A)[cfg["two-by-two-coupler"]["A-OPM"]],
-        "clm_opm_loss_B": c3db_loss(WAVELENGTH_GRID_NM_B)[cfg["two-by-two-coupler"]["B-OPM"]],
+        "clm_osa_loss_A": c3db_loss(WAVELENGTH_GRID_NM_A, cal_source=cal_source)[cfg["two-by-two-coupler"]["A-OSA"]],
+        "clm_osa_loss_B": c3db_loss(WAVELENGTH_GRID_NM_B, cal_source=cal_source)[cfg["two-by-two-coupler"]["B-OSA"]],
+        "clm_opm_loss_A": c3db_loss(WAVELENGTH_GRID_NM_A, cal_source=cal_source)[cfg["two-by-two-coupler"]["A-OPM"]],
+        "clm_opm_loss_B": c3db_loss(WAVELENGTH_GRID_NM_B, cal_source=cal_source)[cfg["two-by-two-coupler"]["B-OPM"]],
     }
     return result
 
@@ -2783,6 +2786,438 @@ def clm_power_and_frequency_test(
     )
     print(f"{log_name} summary {label}:\n{summary}")
     return raw_df, summary
+
+
+def _mux_dither_states(tile):
+    """Current MuxDitherEnable bit on bank A and bank B."""
+    states = {}
+    for bank in mca.ClmTile.Bank:
+        bank_i = int(bank)
+        name = "A" if bank_i == 0 else "B"
+        states[name] = bool(tile.read_mux_dither_enable(bank_i))
+    return states
+
+
+def _restore_mux_dither_states(tile, states, log=print):
+    """Write each bank's MuxDitherEnable bit back to the value in states."""
+    if not states:
+        return
+    for bank in mca.ClmTile.Bank:
+        bank_i = int(bank)
+        name = "A" if bank_i == 0 else "B"
+        if name not in states:
+            continue
+        wanted = bool(states[name])
+        try:
+            tile.write_mux_dither_enable(bank_i, wanted)
+            state = bool(tile.read_mux_dither_enable(bank_i))
+            log(f"MUX dither bank {name} restored: {'on' if state else 'off'}")
+            if state != wanted:
+                log(
+                    f"WARNING: MUX dither bank {name} read back "
+                    f"{'on' if state else 'off'} after restore."
+                )
+        except Exception as exc:
+            log(f"WARNING: Could not restore MUX dither bank {name}: {exc}")
+
+
+def _enter_auto_current_control(tile, log=print):
+    """Put the tile in auto current control so the TEC setpoints are followed."""
+    log("Setting CLM state to auto current control")
+    tile.set_clm_state(tile.ClmState.AUTO_CURRENT_CONTROL)
+    state = tile.get_clm_state()
+    log(f"CLM state: {getattr(state, 'name', state)}")
+
+
+def _restore_pic_and_mux_setpoints(tile, t_pic_c, t_mux_c=50, log=print):
+    """Write T_MUX back to 50 C and T_PIC back to the setpoint captured at the start."""
+    try:
+        tile.write_mux_tec_setpoint(float(t_mux_c))
+        readback = float(tile.read_mux_tec_setpoint())
+        log(f"T_MUX setpoint restored: {readback:.3f} C")
+    except Exception as exc:
+        log(f"WARNING: Could not restore T_MUX setpoint to {t_mux_c:g} C: {exc}")
+    if t_pic_c is None:
+        return
+    try:
+        tile.write_pic_tec_setpoint(float(t_pic_c))
+        readback = float(tile.read_pic_tec_setpoint())
+        log(f"T_PIC setpoint restored: {readback:.3f} C")
+    except Exception as exc:
+        log(f"WARNING: Could not restore T_PIC setpoint to {t_pic_c:g} C: {exc}")
+
+
+def _wait_temp_settled(
+    commanded_c,
+    read_setpoint,
+    read_measured,
+    name,
+    tolerance_c,
+    timeout_s=30,
+    poll_s=0.5,
+    log=print,
+    readback_warn_c=0.05,
+):
+    """Wait until the measured temperature is within tolerance_c of the command."""
+    if tolerance_c < 0:
+        raise ValueError("tolerance_c must be zero or positive")
+    if timeout_s <= 0:
+        raise ValueError("timeout_s must be positive")
+    if poll_s <= 0:
+        raise ValueError("poll_s must be positive")
+    setpoint = float(read_setpoint())
+    if abs(setpoint - float(commanded_c)) > float(readback_warn_c):
+        log(
+            f"WARNING: {name} setpoint read-back {setpoint:.3f} C differs from "
+            f"commanded {commanded_c:.3f} C by more than {readback_warn_c:g} C."
+        )
+    deadline = time.monotonic() + float(timeout_s)
+    next_log = time.monotonic()
+    measured = float(read_measured())
+    while True:
+        error = abs(measured - float(commanded_c))
+        if error <= float(tolerance_c):
+            log(
+                f"{name} settled: commanded {commanded_c:.3f} C, "
+                f"setpoint read-back {setpoint:.3f} C, measured {measured:.3f} C"
+            )
+            return measured
+        now = time.monotonic()
+        if now >= next_log:
+            log(
+                f"{name} measured {measured:.3f} C, "
+                f"waiting for {commanded_c:.3f} C +/- {tolerance_c:g} C"
+            )
+            next_log = now + 10.0
+        if now >= deadline:
+            log(
+                f"WARNING: measured {name} {measured:.3f} C differs from "
+                f"setpoint {commanded_c:.3f} C by {error:.3f} C."
+            )
+            raise TimeoutError(
+                f"{name} did not reach {commanded_c:.3f} C within {timeout_s:g}s "
+                f"(measured {measured:.3f} C, tolerance {tolerance_c:g} C)."
+            )
+        time.sleep(min(float(poll_s), max(0.0, deadline - time.monotonic())))
+        measured = float(read_measured())
+
+
+def _temperature_targets(t_center, t_span, t_step):
+    """Temperatures from center-span through center+span, on t_step, not past the end."""
+    if t_step <= 0:
+        raise ValueError("t_step must be positive")
+    if t_span < 0:
+        raise ValueError("t_span must be zero or positive")
+    start = float(t_center) - float(t_span)
+    stop = float(t_center) + float(t_span)
+    raw = np.round(np.arange(start, stop + float(t_step) / 2.0, float(t_step)), 6)
+    return [float(value) for value in raw if float(value) <= stop + 1e-6]
+
+
+def _sample_temp_sweep(
+    tile, osa, commanded_c, measured_c, et_s, idx_tile,
+    commanded_column, measured_column, trace="TRA",
+):
+    """One dwell: CLM channel power, aux power, and OSA peaks at this setpoint."""
+    clm = {
+        "A": np.asarray(tile.read_optical_power_monitors(tile.Bank.BANK_A), dtype=float),
+        "B": np.asarray(tile.read_optical_power_monitors(tile.Bank.BANK_B), dtype=float),
+    }
+    aux = {
+        "A": np.asarray(tile.read_aux_optical_power_monitors(tile.Bank.BANK_A), dtype=float),
+        "B": np.asarray(tile.read_aux_optical_power_monitors(tile.Bank.BANK_B), dtype=float),
+    }
+    for bank in ("A", "B"):
+        if len(clm[bank]) != 8 or len(aux[bank]) != 8:
+            raise ValueError(
+                f"Expected 8 CLM and aux powers on bank {bank}, "
+                f"got {len(clm[bank])} and {len(aux[bank])}"
+            )
+    osa.write(f":TRAC:ACTIVE {trace}")
+    osa.sweep_done = False
+    osa.single_sweep()
+    wavelength_nm, power_dbm = osa.get_data()
+    _peak_wavelength, peak_power = _strongest_peaks(wavelength_nm, power_dbm, count=16)
+    osa_power = {"A": peak_power[0:16:2], "B": peak_power[1:16:2]}
+    stamp = _now()
+    rows = []
+    for bank in ("A", "B"):
+        for channel in range(8):
+            channel_uw = float(clm[bank][channel])
+            aux_uw = float(aux[bank][channel])
+            ratio = aux_uw / channel_uw if channel_uw > 0 else float("nan")
+            rows.append({
+                "time": stamp,
+                "et_s": et_s,
+                "idx_tile": idx_tile,
+                "bank": bank,
+                "ch": channel,
+                commanded_column: float(commanded_c),
+                measured_column: float(measured_c),
+                "clm_power_uW": channel_uw,
+                "aux_power_uW": aux_uw,
+                "osa_peak_power_dBm": float(osa_power[bank][channel]),
+                "aux_over_ch_power": ratio,
+            })
+    return rows
+
+
+def _save_temp_sweep(raw, data_dir, tile_index, serial_number, note, log, stem, plot_name):
+    """Write the sweep CSV and the two-column plot. Returns True when a CSV is written."""
+    if data_dir is None or raw is None or len(raw) == 0:
+        return False
+    csv_path = save_run(
+        raw,
+        data_dir,
+        f"{stem}_tile{tile_index}",
+        params={"note": note, "tile_index": tile_index},
+    )
+    log(f"{plot_name} CSV: {csv_path}")
+    try:
+        import clm_plots as plots
+
+        plot = plots.plot_t_mux_sweep if plot_name == "T_MUX sweep" else plots.plot_t_pic_sweep
+        plot_path = plot(
+            raw,
+            output_dir=data_dir,
+            file_stem=csv_path.stem,
+            show=False,
+            serial_number=serial_number,
+            tile_index=tile_index,
+        )
+        if plot_path is not None:
+            log(f"{plot_name} plot: {plot_path}")
+    except Exception as exc:
+        log(f"WARNING: {plot_name} plot save failed: {exc}")
+    return True
+
+
+def _run_setpoint_sweep(
+    tile,
+    osa,
+    cfg,
+    *,
+    name,
+    targets_for,
+    write_name,
+    read_setpoint_name,
+    read_measured_name,
+    commanded_column,
+    measured_column,
+    stem,
+    settle_tolerance_c,
+    settle_timeout_s,
+    poll_s,
+    prepare_tile,
+    settle_s,
+    tb,
+    tile_index,
+    data_dir,
+    serial_number,
+    note,
+    log,
+    trace,
+    restore_t_mux_c=50,
+):
+    """Sweep one TEC setpoint in auto current control and restore both setpoints."""
+    if tile is None:
+        raise ValueError("tile handle is required")
+    if osa is None:
+        raise ValueError("osa handle is required")
+    if tile_index is None:
+        tile_index = cfg.get("tile_index", 3)
+    if data_dir is None:
+        data_dir = cfg.get("data_dir")
+    label = f"tile {tile_index}"
+    if prepare_tile:
+        tile = prepare_tile_mission(
+            tb, tile, cfg, tile_index=tile_index, settle_s=settle_s, log=log
+        )
+
+    frames = []
+    saved = False
+    initial_t_pic = None
+    t0 = time.monotonic()
+    try:
+        initial_t_pic = float(tile.read_pic_tec_setpoint())
+        log(f"Initial T_PIC setpoint: {initial_t_pic:.3f} C")
+        _enter_auto_current_control(tile, log=log)
+        write_setpoint = getattr(tile, write_name)
+        read_setpoint = getattr(tile, read_setpoint_name)
+        read_measured = getattr(tile, read_measured_name)
+        targets = targets_for(tile)
+        log(
+            f"{name} sweep {label}: {targets[0]:.3f} to {targets[-1]:.3f} C, "
+            f"{len(targets)} points, settle within {settle_tolerance_c:g} C"
+            + (f" ({note})" if note else "")
+        )
+        for commanded in targets:
+            write_setpoint(commanded)
+            _wait_temp_settled(
+                commanded,
+                read_setpoint,
+                read_measured,
+                name,
+                tolerance_c=settle_tolerance_c,
+                timeout_s=settle_timeout_s,
+                poll_s=poll_s,
+                log=log,
+            )
+            et_s = round(time.monotonic() - t0, 1)
+            measured = float(read_measured())
+            rows = _sample_temp_sweep(
+                tile,
+                osa,
+                commanded,
+                measured,
+                et_s,
+                int(tile_index),
+                commanded_column,
+                measured_column,
+                trace=trace,
+            )
+            frames.append(pd.DataFrame(rows))
+            log(f"{name} {commanded:.3f} C, measured {measured:.3f} C, et_s={et_s}")
+        raw = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+        saved = _save_temp_sweep(
+            raw, data_dir, tile_index, serial_number, note, log, stem, f"{name} sweep"
+        )
+        return raw
+    except Exception:
+        if frames and not saved:
+            raw = pd.concat(frames, ignore_index=True)
+            log(f"{name} sweep {label} failed. Saving {len(raw)} rows collected so far.")
+            _save_temp_sweep(
+                raw, data_dir, tile_index, serial_number, note, log, stem, f"{name} sweep"
+            )
+        raise
+    finally:
+        _restore_pic_and_mux_setpoints(
+            tile, initial_t_pic, t_mux_c=restore_t_mux_c, log=log
+        )
+
+
+def clm_t_mux_sweep(
+    tile,
+    osa,
+    cfg,
+    *,
+    tb=None,
+    tile_index=None,
+    t_center=50,
+    t_span=11,
+    t_step=1.5,
+    settle_tolerance_c=0.25,
+    settle_timeout_s=30,
+    poll_s=0.5,
+    prepare_tile=True,
+    settle_s=30,
+    data_dir=None,
+    serial_number="",
+    note="",
+    log=print,
+    trace="TRA",
+    restore_t_mux_c=50,
+):
+    """Sweep T_MUX from center-span to center+span in auto current control.
+
+    Points stay on t_step and do not pass the upper end. Stabilization gains
+    and dither amplitude are left unchanged. Afterwards T_MUX returns to 50 C
+    and T_PIC returns to the setpoint read before the sweep.
+    """
+    def targets_for(_tile):
+        return _temperature_targets(t_center, t_span, t_step)
+
+    return _run_setpoint_sweep(
+        tile,
+        osa,
+        cfg,
+        name="T_MUX",
+        targets_for=targets_for,
+        write_name="write_mux_tec_setpoint",
+        read_setpoint_name="read_mux_tec_setpoint",
+        read_measured_name="read_temp_mux",
+        commanded_column="T_MUX",
+        measured_column="temp_mux",
+        stem="clm_t_mux_sweep",
+        settle_tolerance_c=settle_tolerance_c,
+        settle_timeout_s=settle_timeout_s,
+        poll_s=poll_s,
+        prepare_tile=prepare_tile,
+        settle_s=settle_s,
+        tb=tb,
+        tile_index=tile_index,
+        data_dir=data_dir,
+        serial_number=serial_number,
+        note=note,
+        log=log,
+        trace=trace,
+        restore_t_mux_c=restore_t_mux_c,
+    )
+
+
+def clm_t_pic_sweep(
+    tile,
+    osa,
+    cfg,
+    *,
+    tb=None,
+    tile_index=None,
+    t_span=1.5,
+    t_step=0.25,
+    settle_tolerance_c=0.1,
+    settle_timeout_s=30,
+    poll_s=0.5,
+    prepare_tile=True,
+    settle_s=30,
+    data_dir=None,
+    serial_number="",
+    note="",
+    log=print,
+    trace="TRA",
+    restore_t_mux_c=50,
+):
+    """Sweep T_PIC around the live temperature in auto current control.
+
+    T_PIC0 is read after the tile enters auto current control. Stabilization
+    gains and dither amplitude are left unchanged. Afterwards T_MUX returns
+    to 50 C and T_PIC returns to the setpoint read before the sweep.
+    """
+    def targets_for(ready_tile):
+        t_pic0 = float(ready_tile.read_temp_pic())
+        targets = _temperature_targets(t_pic0, t_span, t_step)
+        log(
+            f"T_PIC0 {t_pic0:.3f} C, step {t_step:g} C, "
+            f"settle within {settle_tolerance_c:g} C"
+        )
+        return targets
+
+    return _run_setpoint_sweep(
+        tile,
+        osa,
+        cfg,
+        name="T_PIC",
+        targets_for=targets_for,
+        write_name="write_pic_tec_setpoint",
+        read_setpoint_name="read_pic_tec_setpoint",
+        read_measured_name="read_temp_pic",
+        commanded_column="T_PIC",
+        measured_column="temp_pic",
+        stem="clm_t_pic_sweep",
+        settle_tolerance_c=settle_tolerance_c,
+        settle_timeout_s=settle_timeout_s,
+        poll_s=poll_s,
+        prepare_tile=prepare_tile,
+        settle_s=settle_s,
+        tb=tb,
+        tile_index=tile_index,
+        data_dir=data_dir,
+        serial_number=serial_number,
+        note=note,
+        log=log,
+        trace=trace,
+        restore_t_mux_c=restore_t_mux_c,
+    )
 
 
 def _lanes_off(tile):

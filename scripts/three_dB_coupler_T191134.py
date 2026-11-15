@@ -1,6 +1,6 @@
 """Fitted insertion loss of the T191134 fused SMF 3 dB coupler.
 
-This file is self-contained. It depends only on NumPy.
+The Luna path depends only on NumPy. keysight_tls also reads the two OSA CSVs.
 
 The coefficients are the least-squares fit to time-gated Luna OVA data
 (Kaiser gate 0.143 ns, 1300–1320 nm), referenced to 1310 nm. Bar paths are
@@ -9,20 +9,72 @@ white-white and blue-red. Cross paths are white-red and blue-white.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 
+_TLS_CAL_DIR = Path(r"C:\Users\MountainViewLabUser\gitrepos\optical power calibration")
+_TLS_WHITE_RED = _TLS_CAL_DIR / "2_by_2_insertion_loss_white_to_red_OSA.csv"
+_TLS_BLUE_RED = _TLS_CAL_DIR / "2_by_2_insertion_loss_blue_to_red_OSA.csv"
+_TLS_FLAT_DB = 3.5
+_tls_tables: dict[str, tuple[np.ndarray, np.ndarray]] | None = None
 
-def coupler_insertion_loss_db(wavelength_nm: float | np.ndarray) -> list[float] | list[np.ndarray]:
-    """Insertion loss of the fitted fused SMF 2×2 coupler.
+
+def _load_tls_table(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Wavelength (nm) and insertion loss (dB) from a Keysight TLS CSV."""
+    if not path.is_file():
+        raise FileNotFoundError(f"Keysight TLS coupler file not found: {path}")
+    data = np.loadtxt(path, delimiter=",", skiprows=1)
+    if data.ndim != 2 or data.shape[1] < 4:
+        raise ValueError(f"{path.name} must have wavelength_nm and insertion_loss_dB columns.")
+    order = np.argsort(data[:, 0])
+    return data[order, 0], data[order, 3]
+
+
+def _keysight_tls_tables() -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    global _tls_tables
+    if _tls_tables is None:
+        _tls_tables = {
+            "white_red": _load_tls_table(_TLS_WHITE_RED),
+            "blue_red": _load_tls_table(_TLS_BLUE_RED),
+        }
+    return _tls_tables
+
+
+def coupler_insertion_loss_db(
+    wavelength_nm: float | np.ndarray,
+    cal_source: str = "keysight_tls",
+) -> list[float] | list[np.ndarray]:
+    """Insertion loss of the fused SMF 2×2 coupler, in dB.
 
     ``wavelength_nm`` is one wavelength or an array of wavelengths, in nm.
-    The return value is always a list of four insertion losses, in dB, in
-    this order: white-white, white-red, blue-white, blue-red. A single
-    wavelength returns four floats; an array returns four arrays of the same
-    shape. Insertion loss is the positive-loss convention, ``IL = -10 log10(T)``.
+    A single wavelength returns four floats. An array returns four arrays of
+    the same shape.
+
+    ``cal_source='luna'`` uses the Luna OVA fit. The four values are
+    white-white, white-red, blue-white, blue-red. Insertion loss is
+    ``IL = -10 log10(T)``.
+
+    ``cal_source='keysight_tls'`` reads insertion_loss_dB from the Keysight
+    TLS CSVs. The four values are white-red, blue-red, 3.5 dB, 3.5 dB.
+    Wavelengths between table rows are linearly interpolated.
     """
+    source = str(cal_source).strip().lower()
+    if source not in ("luna", "keysight_tls"):
+        raise ValueError("cal_source must be 'luna' or 'keysight_tls'.")
     wavelength = np.asarray(wavelength_nm, dtype=float)
     scalar = wavelength.ndim == 0
+    if source == "keysight_tls":
+        tables = _keysight_tls_tables()
+        white_nm, white_db = tables["white_red"]
+        blue_nm, blue_db = tables["blue_red"]
+        white_red = np.interp(wavelength, white_nm, white_db)
+        blue_red = np.interp(wavelength, blue_nm, blue_db)
+        flat = np.full_like(wavelength, _TLS_FLAT_DB, dtype=float)
+        losses = [white_red, blue_red, flat, flat.copy()]
+        if scalar:
+            return [float(value) for value in losses]
+        return losses
     delta_nm = wavelength - 1310.0
 
     # Effective input throughput at 1310 nm, and its natural-log slope per nm.
@@ -37,12 +89,12 @@ def coupler_insertion_loss_db(wavelength_nm: float | np.ndarray) -> list[float] 
     cross = np.sin(theta) ** 2
 
     power = (
-        g_white * o_white * bar,
         g_white * o_red * cross,
-        g_blue * o_white * cross,
         g_blue * o_red * bar,
+        g_white * o_white * bar,
+        g_blue * o_white * cross,
     )
     losses = [-10.0 * np.log10(np.clip(np.asarray(value, dtype=float), 1e-30, None)) for value in power]
     if scalar:
         return [float(value) for value in losses]
-    return losses
+    return [np.asarray(value, dtype=float) for value in losses]

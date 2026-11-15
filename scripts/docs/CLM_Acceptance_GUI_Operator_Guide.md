@@ -108,9 +108,11 @@ Check only the tests you need for this run.
 | **Tap ratio (re-)calibration using OSA** | Compares PIC and MUX (aux) power to OSA through the coupler; updates tap ratios and writes a CLM config YAML. Includes ~60 s settle after channels fire up. | OSA + coupler fibers. Laser-safety fiber prompt. |
 | **power and frequency** | ~15 minute power and wavelength stability via OSA; feeds the test report. | OSA + coupler fibers. If tap cal is also selected in the same run, the tile is not re-initialized for this test. |
 | **power and frequency with MUX dither off** | Turns MUX dither off on both banks, then collects the same OSA data for 6 minutes. The report section is power stability with MUX dither off, using the power stability limit. | OSA + coupler fibers. If tap cal or power and frequency is also selected, the tile is not re-initialized. |
+| **T_MUX sweep** | Puts the tile in auto current control, then steps T_MUX from 39 °C to 60 °C in 1.5 °C steps. 61 °C is past the last 1.5 °C point. Each step waits until the measured T_MUX is within 0.25 °C of the setpoint, then records CLM channel power, aux power, and OSA peak power. Saves a CSV and one plot with bank A and bank B in two columns. No pass/fail. Restores T_MUX to 50 °C and T_PIC to the setpoint from the start of the sweep. Stabilization gains and dither amplitude are left unchanged. | OSA + coupler fibers. If an earlier optical test is also selected, the tile is not re-initialized. |
+| **T_PIC sweep** | Puts the tile in auto current control, then steps T_PIC from the current PIC temperature minus 1.5 °C to plus 1.5 °C in 0.25 °C steps. Each step waits until the measured T_PIC is within 0.1 °C of the setpoint, then records CLM channel power, aux power, and OSA peak power. Saves a CSV and one plot with bank A and bank B in two columns. No pass/fail. Restores T_MUX to 50 °C and T_PIC to the setpoint from the start of the sweep. Stabilization gains and dither amplitude are left unchanged. | OSA + coupler fibers. If an earlier optical test, including T_MUX sweep, is also selected, the tile is not re-initialized. |
 | **PER** | Polarization extinction vs Arroyo temperature ramp (about 25–45 °C). Bank A uses ER-1000; bank B uses ER-100. | Arroyo TEC + both PER meters; PER fiber paths. |
 
-For each tile in **Tile index(es)**, the selected tests run in this order, then the next tile starts: FW upgrade → tap ratio → power and frequency → power and frequency with MUX dither off → PER.
+For each tile in **Tile index(es)**, the selected tests run in this order, then the next tile starts: FW upgrade → tap ratio → power and frequency → power and frequency with MUX dither off → T_MUX sweep → T_PIC sweep → PER.
 
 ---
 
@@ -121,7 +123,7 @@ For each tile in **Tile index(es)**, the selected tests run in this order, then 
 3. On **Acceptance test**, check the tests to run.  
 4. Click **Run selected tests**.  
 
-**Laser safety popup** (once per tile, just before that tile's tap-ratio, power and frequency, or MUX dither off test):
+**Laser safety popup** (once per tile, just before that tile's tap-ratio, power and frequency, MUX dither off, T_MUX sweep, or T_PIC sweep test):
 
 > Tile N: please connect DUT output to coupler input (A→white, B→blue).
 

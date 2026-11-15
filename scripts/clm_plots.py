@@ -169,6 +169,96 @@ def plot_power_vs_time(
     return _save_or_show(fig, output_dir, f"{file_stem}_power.png", show)
 
 
+def _plot_temp_sweep(
+    df_or_path,
+    x_column,
+    heading,
+    xlabel,
+    output_dir=None,
+    file_stem="temp_sweep",
+    show=True,
+    serial_number=None,
+    tile_index=None,
+):
+    """OSA peak power and aux/channel power versus one commanded temperature.
+
+    One figure, two columns: bank A on the left and bank B on the right.
+    Saves ``{file_stem}.png``.
+    """
+    frame = _load(df_or_path)
+    if "ch" in frame.columns:
+        frame["ch"] = pd.to_numeric(frame["ch"], errors="coerce")
+    metrics = (
+        ("osa_peak_power_dBm", "OSA reported power (dBm)"),
+        ("aux_over_ch_power", "aux power / channel power"),
+    )
+    fig, axes = plt.subplots(2, 2, figsize=(14, 8), sharex=True)
+    for col, bank in enumerate(("A", "B")):
+        subset = frame[frame["bank"].astype(str) == bank] if "bank" in frame.columns else frame
+        for row, (column, ylabel) in enumerate(metrics):
+            ax = axes[row, col]
+            if column in subset.columns and not subset.empty:
+                sns.lineplot(
+                    data=subset,
+                    x=x_column,
+                    y=column,
+                    hue="ch",
+                    palette="bright",
+                    ax=ax,
+                    legend="brief" if col == 1 else False,
+                )
+            ax.set_title(_per_plot_heading(heading, serial_number, tile_index, bank))
+            ax.set_ylabel(ylabel)
+            ax.set_xlabel(xlabel)
+            ax.grid(True)
+    fig.tight_layout()
+    return _save_or_show(fig, output_dir, f"{file_stem}.png", show)
+
+
+def plot_t_pic_sweep(
+    df_or_path,
+    output_dir=None,
+    file_stem="t_pic_sweep",
+    show=True,
+    serial_number=None,
+    tile_index=None,
+):
+    """OSA peak power and aux/channel power versus commanded T_PIC."""
+    return _plot_temp_sweep(
+        df_or_path,
+        "T_PIC",
+        "T_PIC sweep",
+        "T_PIC (C)",
+        output_dir=output_dir,
+        file_stem=file_stem,
+        show=show,
+        serial_number=serial_number,
+        tile_index=tile_index,
+    )
+
+
+def plot_t_mux_sweep(
+    df_or_path,
+    output_dir=None,
+    file_stem="t_mux_sweep",
+    show=True,
+    serial_number=None,
+    tile_index=None,
+):
+    """OSA peak power and aux/channel power versus commanded T_MUX."""
+    return _plot_temp_sweep(
+        df_or_path,
+        "T_MUX",
+        "T_MUX sweep",
+        "T_MUX (C)",
+        output_dir=output_dir,
+        file_stem=file_stem,
+        show=show,
+        serial_number=serial_number,
+        tile_index=tile_index,
+    )
+
+
 def plot_power_stability(df_or_path, power_targets=(12, 10, 8), p_ylim=(6000, 14000)):
     """Power and VOA current versus time, one panel pair per lane.
 

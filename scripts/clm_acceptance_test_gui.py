@@ -263,6 +263,93 @@ def run_power_and_frequency_mux_dither_off(
             )
 
 
+def run_t_mux_sweep(session: "StationSession", meta: "DutMeta") -> None:
+    """Sweep T_MUX from 39 C to 60 C. Records and plots; no pass/fail."""
+    osa = session.get("osa")
+    if session.tb is None or osa is None:
+        raise RuntimeError(
+            "Start the test station with testboard and osa before T_MUX sweep."
+        )
+    note = meta.comment or f"acceptance T_MUX sweep DUT={meta.serial_number}"
+    selected_ids = set(session.results.get("selected_test_ids") or [])
+    prepare_tile = not (
+        {"tap_ratios", "power_and_frequency", "power_and_frequency_mux_dither_off"}
+        & selected_ids
+    )
+    session.log(
+        f"T_MUX sweep starting for DUT {meta.serial_number!r}, "
+        f"tiles {meta.tile_indexes}, operator {meta.operator!r}"
+        + (
+            " (skipping re-init/power-on; an earlier test already prepared the tile)"
+            if not prepare_tile
+            else ""
+        )
+    )
+    for idx in meta.tile_indexes:
+        tile = _tile_from_session(session, idx)
+        session.log(f"T_MUX sweep tile {idx} (39 to 60 C, 1.5 C steps) ...")
+        raw = clm_exp.clm_t_mux_sweep(
+            tile,
+            osa,
+            session.cfg,
+            tb=session.tb,
+            tile_index=idx,
+            prepare_tile=prepare_tile,
+            settle_s=30,
+            data_dir=session.output_dir(),
+            serial_number=meta.serial_number,
+            note=f"{note} tile={idx}",
+            log=session.log,
+        )
+        session.log(f"T_MUX sweep tile {idx} finished: {len(raw)} rows")
+
+
+def run_t_pic_sweep(session: "StationSession", meta: "DutMeta") -> None:
+    """Sweep T_PIC around the live temperature. Records and plots; no pass/fail."""
+    osa = session.get("osa")
+    if session.tb is None or osa is None:
+        raise RuntimeError(
+            "Start the test station with testboard and osa before T_PIC sweep."
+        )
+    note = meta.comment or f"acceptance T_PIC sweep DUT={meta.serial_number}"
+    selected_ids = set(session.results.get("selected_test_ids") or [])
+    prepare_tile = not (
+        {
+            "tap_ratios",
+            "power_and_frequency",
+            "power_and_frequency_mux_dither_off",
+            "t_mux_sweep",
+        }
+        & selected_ids
+    )
+    session.log(
+        f"T_PIC sweep starting for DUT {meta.serial_number!r}, "
+        f"tiles {meta.tile_indexes}, operator {meta.operator!r}"
+        + (
+            " (skipping re-init/power-on; an earlier test already prepared the tile)"
+            if not prepare_tile
+            else ""
+        )
+    )
+    for idx in meta.tile_indexes:
+        tile = _tile_from_session(session, idx)
+        session.log(f"T_PIC sweep tile {idx} (T_PIC0 +/- 1.5 C, 0.25 C steps) ...")
+        raw = clm_exp.clm_t_pic_sweep(
+            tile,
+            osa,
+            session.cfg,
+            tb=session.tb,
+            tile_index=idx,
+            prepare_tile=prepare_tile,
+            settle_s=30,
+            data_dir=session.output_dir(),
+            serial_number=meta.serial_number,
+            note=f"{note} tile={idx}",
+            log=session.log,
+        )
+        session.log(f"T_PIC sweep tile {idx} finished: {len(raw)} rows")
+
+
 def _report_spec_from_yaml(metric_names: list[str] | None = None) -> dict:
     """Build report limit tables from clm_test_spec.yaml (fallback to report defaults)."""
     try:
@@ -480,6 +567,22 @@ ACCEPTANCE_TESTS: list[AcceptanceTest] = [
         "Turn MUX dither off, then collect 6 min of the same OSA power and wavelength data. "
         "Report section is power stability with MUX dither off, using the power stability limit.",
         run=run_power_and_frequency_mux_dither_off,
+    ),
+    AcceptanceTest(
+        "t_mux_sweep",
+        "T_MUX sweep",
+        "Put the tile in auto current control and sweep T_MUX from 39 C to 60 C "
+        "in 1.5 C steps. No pass/fail. Afterwards T_MUX returns to 50 C and "
+        "T_PIC returns to its starting setpoint.",
+        run=run_t_mux_sweep,
+    ),
+    AcceptanceTest(
+        "t_pic_sweep",
+        "T_PIC sweep",
+        "Put the tile in auto current control, then sweep T_PIC from the current "
+        "temperature minus 1.5 C to plus 1.5 C in 0.25 C steps. "
+        "No pass/fail. Afterwards T_MUX returns to 50 C and T_PIC returns to its starting setpoint.",
+        run=run_t_pic_sweep,
     ),
     AcceptanceTest(
         "per",
@@ -886,6 +989,8 @@ class ClmAcceptanceTestGui(tk.Tk):
             "tap_ratios",
             "power_and_frequency",
             "power_and_frequency_mux_dither_off",
+            "t_mux_sweep",
+            "t_pic_sweep",
         }
         needs_coupler_prompt = bool(selected_ids & coupler_test_ids)
 
