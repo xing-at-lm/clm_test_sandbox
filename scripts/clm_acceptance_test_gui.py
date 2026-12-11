@@ -96,23 +96,30 @@ def _tile_from_session(session: "StationSession", tile_index: int):
 
 
 def run_fw_upgrade(session: "StationSession", meta: "DutMeta") -> None:
-    """Flash firmware on each selected tile (one at a time)."""
-    if session.tb is None:
+    """Flash firmware at the test-board level via tb.firmware_update()."""
+    tb = session.tb
+    if tb is None:
         raise RuntimeError("Start the test station before running FW upgrade.")
     note = meta.comment or f"acceptance FW upgrade DUT={meta.serial_number}"
     session.log(
         f"FW upgrade starting for DUT {meta.serial_number!r}, "
         f"tiles {meta.tile_indexes}, operator {meta.operator!r}"
     )
+    fw_path = clm_exp.clm_fw_update(tb, note=note)
     for idx in meta.tile_indexes:
-        tile = _tile_from_session(session, idx)
-        session.log(f"FW upgrade tile {idx} ...")
-        fw_path = clm_exp.clm_fw_update(tile, note=f"{note} tile={idx}")
-        session.log(f"FW upgrade tile {idx} finished: {fw_path}")
+        tile = tb.module.packages[0].tiles[idx]
+        if tile is None:
+            raise RuntimeError(f"Tile {idx} not present after firmware update.")
+        fw_ver = tile.read_fw_version()
+        session.log(f"FW upgrade tile {idx} finished: {fw_path} (fw={fw_ver})")
 
 
 def run_tap_ratio_cal_osa(session: "StationSession", meta: "DutMeta") -> None:
-    """Recalibrate PIC tap ratios one tile at a time via OSA + coupler loss."""
+    """Recalibrate tap ratios twice: a rough pass, then a fine pass.
+
+    Each pass writes FRU and its own config YAML. The fine pass starts from
+    the taps saved by the rough pass.
+    """
     osa = session.get("osa")
     if session.tb is None or osa is None:
         raise RuntimeError(
@@ -126,24 +133,29 @@ def run_tap_ratio_cal_osa(session: "StationSession", meta: "DutMeta") -> None:
     total_rows = 0
     for idx in meta.tile_indexes:
         tile = _tile_from_session(session, idx)
-        session.log(f"Tap ratio OSA cal tile {idx} ...")
-        summary = clm_exp.clm_tap_ratio_cal_osa(
-            tile,
-            osa,
-            session.cfg,
-            settle_s=60,
-            write_fru=True,
-            note=f"{note} tile={idx}",
-            tile_index=idx,
-            tb=session.tb,
-            log=session.log,
-            n_samples=3,
-            data_dir=session.output_dir(),
-            dut_sn=meta.serial_number,
-            operator=meta.operator,
-        )
-        total_rows += len(summary)
-        session.log(f"Tap ratio OSA cal tile {idx} finished: {len(summary)} channel rows")
+        for stage in ("rough", "fine"):
+            session.log(f"Tap ratio OSA cal tile {idx}, {stage} pass ...")
+            summary = clm_exp.clm_tap_ratio_cal_osa(
+                tile,
+                osa,
+                session.cfg,
+                settle_s=60,
+                write_fru=True,
+                note=f"{note} tile={idx} {stage}",
+                tile_index=idx,
+                tb=session.tb,
+                log=session.log,
+                n_samples=3,
+                data_dir=session.output_dir(),
+                dut_sn=meta.serial_number,
+                operator=meta.operator,
+                yaml_tag=stage,
+            )
+            total_rows += len(summary)
+            session.log(
+                f"Tap ratio OSA cal tile {idx} {stage} pass finished: "
+                f"{len(summary)} channel rows"
+            )
     session.log(f"Tap ratio OSA cal finished: {total_rows} channel rows, FRU updated")
 
 
@@ -202,7 +214,7 @@ def run_power_and_frequency(session: "StationSession", meta: "DutMeta") -> None:
 def run_power_and_frequency_mux_dither_off(
     session: "StationSession", meta: "DutMeta"
 ) -> None:
-    """Turn MUX dither off, then collect the power/frequency trace for 6 min."""
+    """Turn MUX dither off, collect 6 min, then turn MUX dither back on."""
     osa = session.get("osa")
     if session.tb is None or osa is None:
         raise RuntimeError(
@@ -226,33 +238,37 @@ def run_power_and_frequency_mux_dither_off(
     for idx in meta.tile_indexes:
         tile = _tile_from_session(session, idx)
         session.log(f"Power and frequency with MUX dither off, tile {idx} (6 min) ...")
-        _raw_df, summary = clm_exp.clm_power_and_frequency_test(
-            tile,
-            osa,
-            session.cfg,
-            tb=session.tb,
-            tile_index=idx,
-            test_duration=60 * 6,
-            sample_interval=10,
-            settle_s=30,
-            prepare_tile=prepare_tile,
-            data_dir=session.output_dir(),
-            serial_number=meta.serial_number,
-            note=f"{note} tile={idx}",
-            log=session.log,
-            mux_dither=False,
-            csv_stem=f"clm_power_n_wavelength_stability_mux_dither_off_tile{idx}",
-            plot="power",
-            plot_heading="power vs time, MUX dither off",
-            log_name="Power and frequency, MUX dither off",
-        )
-        summaries.append(
-            clm_exp.stability_report_frame(summary, clm_exp.MUX_DITHER_OFF_STABILITY)
-        )
-        session.log(
-            f"Power and frequency with MUX dither off, tile {idx} finished: "
-            f"{len(summaries[-1])} channel rows"
-        )
+        try:
+            _raw_df, summary = clm_exp.clm_power_and_frequency_test(
+                tile,
+                osa,
+                session.cfg,
+                tb=session.tb,
+                tile_index=idx,
+                test_duration=60 * 6,
+                sample_interval=10,
+                settle_s=30,
+                prepare_tile=prepare_tile,
+                data_dir=session.output_dir(),
+                serial_number=meta.serial_number,
+                note=f"{note} tile={idx}",
+                log=session.log,
+                mux_dither=False,
+                csv_stem=f"clm_power_n_wavelength_stability_mux_dither_off_tile{idx}",
+                plot="power",
+                plot_heading="power vs time, MUX dither off",
+                log_name="Power and frequency, MUX dither off",
+            )
+            summaries.append(
+                clm_exp.stability_report_frame(summary, clm_exp.MUX_DITHER_OFF_STABILITY)
+            )
+            session.log(
+                f"Power and frequency with MUX dither off, tile {idx} finished: "
+                f"{len(summaries[-1])} channel rows"
+            )
+        finally:
+            session.log(f"Turning MUX dither back on for tile {idx}")
+            clm_exp.set_mux_dither_enable(tile, True, log=session.log)
     if summaries:
         combined = pd.concat(summaries, ignore_index=True)
         _append_summary(session, "mux_dither_off_summary", combined)
@@ -264,7 +280,7 @@ def run_power_and_frequency_mux_dither_off(
 
 
 def run_t_mux_sweep(session: "StationSession", meta: "DutMeta") -> None:
-    """Sweep T_MUX from 39 C to 60 C. Records and plots; no pass/fail."""
+    """Sweep T_MUX from 40 C to 60 C. Records and plots; no pass/fail."""
     osa = session.get("osa")
     if session.tb is None or osa is None:
         raise RuntimeError(
@@ -287,7 +303,7 @@ def run_t_mux_sweep(session: "StationSession", meta: "DutMeta") -> None:
     )
     for idx in meta.tile_indexes:
         tile = _tile_from_session(session, idx)
-        session.log(f"T_MUX sweep tile {idx} (39 to 60 C, 1.5 C steps) ...")
+        session.log(f"T_MUX sweep tile {idx} (40 to 60 C, 1.5 C steps) ...")
         raw = clm_exp.clm_t_mux_sweep(
             tile,
             osa,
@@ -552,7 +568,9 @@ ACCEPTANCE_TESTS: list[AcceptanceTest] = [
     AcceptanceTest(
         "tap_ratios",
         "Tap ratio (re-)calibration using OSA",
-        "Compare PIC and MUX (aux) monitors to OSA+coupler loss; rewrite both tap arrays.",
+        "Compare PIC and MUX (aux) monitors to OSA+coupler loss. "
+        "Runs a rough pass, saves FRU and a YAML, then a fine pass that trims the taps "
+        "and saves FRU and a second YAML. T_MUX is set to 50 C before each pass.",
         run=run_tap_ratio_cal_osa,
     ),
     AcceptanceTest(
@@ -565,14 +583,15 @@ ACCEPTANCE_TESTS: list[AcceptanceTest] = [
         "power_and_frequency_mux_dither_off",
         "power and frequency with MUX dither off",
         "Turn MUX dither off, then collect 6 min of the same OSA power and wavelength data. "
+        "MUX dither is turned back on when the collection finishes. "
         "Report section is power stability with MUX dither off, using the power stability limit.",
         run=run_power_and_frequency_mux_dither_off,
     ),
     AcceptanceTest(
         "t_mux_sweep",
         "T_MUX sweep",
-        "Put the tile in auto current control and sweep T_MUX from 39 C to 60 C "
-        "in 1.5 C steps. No pass/fail. Afterwards T_MUX returns to 50 C and "
+        "Put the tile in auto current control and sweep T_MUX from 40 C to 60 C "
+        "in 1.5 C steps, including 60 C. No pass/fail. Afterwards T_MUX returns to 50 C and "
         "T_PIC returns to its starting setpoint.",
         run=run_t_mux_sweep,
     ),
@@ -1019,13 +1038,27 @@ class ClmAcceptanceTestGui(tk.Tk):
             run_t0 = time.perf_counter()
             ran_any = False
             stop_run = False
+            board_tests = [t for t in selected if t.test_id == "fw_upgrade"]
+            tile_tests = [t for t in selected if t.test_id != "fw_upgrade"]
+            for test in board_tests:
+                self.session.log(f"--- Board: {test.label} ---")
+                test_t0 = time.perf_counter()
+                if test.run is not None:
+                    test.run(self.session, meta)
+                ran_any = True
+                elapsed = time.perf_counter() - test_t0
+                self.session.log(
+                    f"Board {test.label}: elapsed {_format_elapsed(elapsed)}"
+                )
             for idx in meta.tile_indexes:
+                if not tile_tests:
+                    break
                 self.session.cfg["tile_index"] = int(idx)
                 tile_meta = _tile_meta(meta, idx)
                 self.session.log(f"=== Tile {idx} ===")
                 tile_t0 = time.perf_counter()
                 asked_coupler = False
-                for test in selected:
+                for test in tile_tests:
                     if (
                         needs_coupler_prompt
                         and not asked_coupler

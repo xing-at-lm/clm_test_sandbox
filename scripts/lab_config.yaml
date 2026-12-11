@@ -10,7 +10,7 @@ test_board_type: EVK # CLM-M, CNT, EVK
 test_station:
   instruments:
     - testboard
-    - tec_thorlab
+    #- tec_thorlab
     - tec_arroyo
     - per_meter
     - per_meter_er100
@@ -29,7 +29,7 @@ two-by-two-coupler:
 
 firmware:
   dir: C:\Users\MountainViewLabUser\gitrepos\clm_bin_files\bin_files
-  filename: clm_rel_marlow_tile_v1.12.bin
+  filename: clm_rel_marlow_tile_v1.16.bin
 
 per_meter_port: COM7
 per_meter_er100_port: COM5

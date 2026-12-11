@@ -149,7 +149,7 @@ def load_section_results(
             summary = clm_exp.summarize_clm_stability(raw, power_tgt_mw=power_tgt_mw)
             summary = _keep_metrics(summary, power_metrics)
             if summary.empty:
-                log("Power and wavelength CSVs had no samples after the 60 s startup skip.")
+                log("Power and wavelength CSVs had no samples after the 120 s startup skip.")
             else:
                 frames.append(summary)
 
@@ -168,7 +168,7 @@ def load_section_results(
             summary = clm_exp.stability_report_frame(summary, DITHER_OFF_METRIC)
             summary = _keep_metrics(summary, [DITHER_OFF_METRIC])
             if summary.empty:
-                log("MUX dither off CSVs had no samples after the 60 s startup skip.")
+                log("MUX dither off CSVs had no samples after the 120 s startup skip.")
             else:
                 frames.append(summary)
 

@@ -3,7 +3,7 @@
 
 firmware:
   dir: C:\Users\MountainViewLabUser\gitrepos\clm_bin_files\bin_files
-  filename: clm_rel_marlow_tile_v1.14.bin
+  filename: clm_rel_marlow_tile_v1.16.bin
 
 # Pass/fail limits. Each error/stability/PER entry is [low, high] inclusive, then unit.
 clm_test_spec:

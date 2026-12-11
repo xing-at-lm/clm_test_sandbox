@@ -368,3 +368,24 @@ plots.plot_overnight(cfg["overnight_csv"])
 
 # %% close Arroyo TEC
 # tec_arroyo.close()
+#%%
+mca.set_clm_control_config(tile, dither_period_s=6, kp_tpic=0.0, kp_ld=0.0, kp_voa=0.0, amp_t_mux=0, ALPHA_I_LD=0.5)    
+# %%
+T_PIC,T_MUX=tile.read_temp_pic(), tile.read_temp_mux()
+print(f"T_PIC: {T_PIC:.2f} C, T_MUX: {T_MUX:.2f} C")
+# %%
+# %%
+#tile.et_clm_state(tile.ClmState.MISSION) 
+tile.set_clm_state(tile.ClmState.AUTO_CURRENT_CONTROL)
+
+t_pic=45
+t_mux=55
+
+tile.write_pic_tec_setpoint(t_pic)
+tile.write_mux_tec_setpoint(t_mux)
+for i in range(30):
+    time.sleep(1)
+    T_PIC_mon,T_MUX_mon=tile.read_temp_pic(), tile.read_temp_mux()
+    print(f"T_PIC_mon -T_PIC_set: {T_PIC_mon-t_pic:.2f} C, T_MUX_mon - T_MUX_set: {T_MUX_mon -t_mux:.2f} C")
+
+# %%

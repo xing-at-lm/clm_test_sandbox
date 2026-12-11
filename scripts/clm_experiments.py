@@ -65,15 +65,16 @@ def load_test_spec(path=None):
         return yaml.safe_load(handle)
 
 
-def clm_fw_update(tile, spec=None, note=""):
-    """Flash firmware named in clm_test_spec.yaml onto one tile.
+def clm_fw_update(tb, idx_tile=None, spec=None, note=""):
+    """Flash firmware named in clm_test_spec.yaml at the test-board level.
 
-    Uses ``tile.firmware_update`` (per-tile, not board-wide).
+    Uses ``tb.firmware_update``. When ``idx_tile`` is provided, fetches the
+    refreshed tile handle ``tb.module.packages[0].tiles[idx_tile]`` afterward.
     ``spec`` may be the loaded YAML dict, or None to load clm_test_spec.yaml.
     Returns the absolute path of the binary that was programmed.
     """
-    if tile is None:
-        raise ValueError("tile handle is required for firmware update")
+    if tb is None:
+        raise ValueError("test board handle (tb) is required for firmware update")
     if spec is None:
         spec = load_test_spec()
     firmware = spec.get("firmware") if isinstance(spec, dict) else None
@@ -84,8 +85,25 @@ def clm_fw_update(tile, spec=None, note=""):
     fw_path = fw_dir / fw_name
     if not fw_path.is_file():
         raise FileNotFoundError(f"Firmware binary not found: {fw_path}")
-    print(f"Updating tile firmware from {fw_path}" + (f" ({note})" if note else ""))
-    tile.firmware_update(str(fw_path))
+    print(f"Updating test-board firmware from {fw_path}" + (f" ({note})" if note else ""))
+    if hasattr(tb, "reopen"):
+        tb.reopen()
+        time.sleep(0.3)
+    try:
+        tb.firmware_update(str(fw_path))
+    except Exception as first_exc:
+        print(
+            f"WARNING: tb.firmware_update failed ({first_exc}); "
+            "reopening test board and retrying once..."
+        )
+        if hasattr(tb, "reopen"):
+            tb.reopen()
+            time.sleep(0.5)
+        tb.firmware_update(str(fw_path))
+    if idx_tile is not None:
+        tile = tb.module.packages[0].tiles[idx_tile]
+        if tile is None:
+            raise RuntimeError(f"Tile {idx_tile} not present after firmware update")
     print(f"Firmware update finished: {fw_name}")
     return fw_path
 
@@ -107,10 +125,14 @@ def _tile_inventory(tb):
 
 
 def reopen_package_tiles(tb, log=print):
-    """Reopen package MCI then every present tile (required after reset / bus errors)."""
-    package = tb.module.packages[0]
-    log("Reopening package MCI + all present tiles...")
-    package.reopen()
+    """Reopen testboard (IO expander + package MCI + present tiles)."""
+    if hasattr(tb, "reopen"):
+        log("Reopening testboard (IO expander + package MCI + all present tiles)...")
+        tb.reopen()
+    else:
+        package = tb.module.packages[0]
+        log("Reopening package MCI + all present tiles...")
+        package.reopen()
     time.sleep(0.3)
 
 
@@ -158,7 +180,7 @@ def ensure_tile_ready(tb, tile_index, log=print):
         return tile
 
     log(f"tile {tile_index} not reachable; hardware-reset all tiles and reopen...")
-    tb.reset_tiles(0xFF)
+    tb.reset_tiles()
     time.sleep(0.5)
     reopen_package_tiles(tb, log=log)
     tile = package.tiles[tile_index]
@@ -2003,18 +2025,25 @@ def _uw_to_dbm(power_uw):
     return 10.0 * np.log10(power_uw / 1000.0)
 
 
-def _strongest_peaks(wavelength_nm, power_dbm, count=16, floor_db=10.0):
+def _strongest_peaks(wavelength_nm, power_dbm, count=16, floor_db=10.0, require_exact=False):
     """Return the count strongest peaks from scipy, sorted by wavelength.
 
     Samples more than floor_db below the trace maximum are clipped to that
     floor before the peak search, so weak peaks are ignored. Returned powers
     are the original samples, not the clipped values.
+
+    require_exact returns (None, None) unless the trace has exactly count
+    peaks above the floor. Other callers still raise when fewer than count
+    peaks are found.
     """
     from scipy.signal import find_peaks
 
     wavelength_nm = np.asarray(wavelength_nm, dtype=float)
     power_dbm = np.asarray(power_dbm, dtype=float)
     if power_dbm.size == 0 or not np.any(np.isfinite(power_dbm)):
+        if require_exact:
+            print("OSA trace peaks: no finite power samples")
+            return None, None
         raise ValueError("OSA trace has no finite power samples")
     threshold = float(np.nanmax(power_dbm) - floor_db)
     clipped = np.where(np.isfinite(power_dbm), power_dbm, threshold)
@@ -2026,6 +2055,8 @@ def _strongest_peaks(wavelength_nm, power_dbm, count=16, floor_db=10.0):
         f"{len(above)} above {threshold:.2f} dBm "
         f"({floor_db:g} dB below the maximum)"
     )
+    if require_exact and len(above) != count:
+        return None, None
     if len(above) < count:
         raise ValueError(
             f"Expected at least {count} OSA peaks within {floor_db:g} dB of "
@@ -2055,7 +2086,7 @@ def _dbm_to_mw(power_dbm):
     return 10.0 ** (np.asarray(power_dbm, dtype=float) / 10.0)
 
 
-def prepare_tile_mission(tb, tile, cfg, tile_index=None, settle_s=30, log=print):
+def prepare_tile_mission(tb, tile, cfg, tile_index=None, settle_s=30, log=print, t_mux_c=None):
     """Initialize one tile into Mission with all lanes on, then settle.
 
     Reopens the package MCI before traffic. Skips CMIS SoftwareReset when it
@@ -2086,6 +2117,10 @@ def prepare_tile_mission(tb, tile, cfg, tile_index=None, settle_s=30, log=print)
 
     apply_control_config(tile, **cfg["control"])
     time.sleep(0.2)
+    if t_mux_c is not None:
+        tile.write_mux_tec_setpoint(float(t_mux_c))
+        readback = float(tile.read_mux_tec_setpoint())
+        log(f"{label} T_MUX setpoint {readback:.3f} C")
     mca.optical_power_on(tile)
     log(f"Enabling all {N_LANES} channels on {label} (fire-up)...")
     mca.clm_lane_enable(tile, chEnableMask=[1] * N_LANES)
@@ -2094,6 +2129,14 @@ def prepare_tile_mission(tb, tile, cfg, tile_index=None, settle_s=30, log=print)
         "before measurements..."
     )
     time.sleep(settle_s)
+    if t_mux_c is not None:
+        measured = float(tile.read_temp_mux())
+        log(f"{label} T_MUX measured {measured:.3f} C")
+        if abs(measured - float(t_mux_c)) > 0.25:
+            log(
+                f"WARNING: {label} T_MUX measured {measured:.3f} C "
+                f"is not within 0.25 C of {float(t_mux_c):g} C"
+            )
     return tile
 
 
@@ -2138,11 +2181,15 @@ def export_clm_config_yaml(
     laser_currents=None,
     voa_currents=None,
     temp_pic=None,
+    yaml_tag="",
 ):
     """Write compact CLM config YAML (current / responsivity / temp) after tap cal.
 
     Filename:
-    ``{tile_index}_0_tile_{dut_sn}_{tile_fru_sn}_config_file_{powerTag}.yaml``
+    ``{tile_index}_0_tile_{tile_fru_sn}_{dut_sn}_config_file_{powerTag}.yaml``
+
+    ``yaml_tag`` is appended before ``.yaml`` so a rough pass and a fine pass
+    each keep their own file.
 
     Optional ``laser_currents`` / ``voa_currents`` / ``temp_pic`` override FRU
     values (used after tap cal when live monitors are written to FRU).
@@ -2180,9 +2227,11 @@ def export_clm_config_yaml(
         },
     }
     tile_fru_sn = _sanitize_name(fru.get("serial_number", "unknown"))
+    tag = _sanitize_name(yaml_tag) if str(yaml_tag).strip() else ""
+    suffix = f"_{tag}" if tag and tag != "unknown" else ""
     filename = (
-        f"{int(tile_index)}_0_tile_{_sanitize_name(dut_sn)}_{tile_fru_sn}_"
-        f"config_file_{_power_tag_mW(power_tgt_mw)}.yaml"
+        f"{int(tile_index)}_0_tile_{tile_fru_sn}_{_sanitize_name(dut_sn)}_"
+        f"config_file_{_power_tag_mW(power_tgt_mw)}{suffix}.yaml"
     )
     path = Path(output_dir) / filename
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -2268,6 +2317,7 @@ def clm_tap_ratio_cal_osa(
     data_dir=None,
     dut_sn="",
     operator="",
+    yaml_tag="",
 ):
     """Recalibrate PIC and MUX MPD tap ratios using OSA + coupler path loss.
 
@@ -2297,7 +2347,8 @@ def clm_tap_ratio_cal_osa(
     label = f"tile {tile_index}" if tile_index is not None else "tile"
     log(f"Tap ratio OSA cal {label}" + (f" ({note})" if note else ""))
     tile = prepare_tile_mission(
-        tb, tile, cfg, tile_index=tile_index, settle_s=settle_s, log=log
+        tb, tile, cfg, tile_index=tile_index, settle_s=settle_s, log=log,
+        t_mux_c=50,
     )
 
     samples = []
@@ -2383,10 +2434,10 @@ def clm_tap_ratio_cal_osa(
             power_targets=list(fru["power_targets"]),
             freq_error_targets=list(fru["freq_error_targets"]),
         )
-        # Laser + PIC temp in setpoints; keep MUX temp, MPD currents, and gains.
+        # Laser + PIC temp in setpoints. Tap cal runs at T_MUX = 50 C.
         tile.flash_write_fru_setpoints(
             live["temp_pic"],
-            float(fru["temp_mux"]),
+            50.0,
             live["laser"],
             list(fru.get("pic_mpd_currents") or [0] * 16),
             list(fru.get("mux_mpd_currents") or [0] * 16),
@@ -2394,7 +2445,7 @@ def clm_tap_ratio_cal_osa(
         )
         log(
             f"Wrote live laser/VOA bias and PIC temp to FRU for {label} "
-            f"(MUX temp left at {float(fru['temp_mux']):.3f} C)"
+            "(MUX temp set to 50 C)"
         )
 
     if data_dir:
@@ -2412,6 +2463,7 @@ def clm_tap_ratio_cal_osa(
                 tile_index=tile_index if tile_index is not None else 0,
                 dut_sn=dut_sn or "unknown",
                 operator=operator or "",
+                yaml_tag=yaml_tag,
                 **yaml_kwargs,
             )
             log(f"CLM config YAML: {yaml_path}")
@@ -2627,7 +2679,7 @@ def stability_report_frame(summary, metric_name=STABILITY_METRIC):
     return frame.reset_index(drop=True)
 
 
-def summarize_clm_stability(df, power_tgt_mw=8, skip_initial_s=60):
+def summarize_clm_stability(df, power_tgt_mw=8, skip_initial_s=120):
     """Reduce a stability dataframe to one row per tile, bank, and channel.
 
     Samples with et_s below skip_initial_s are left out before the means.
@@ -2687,7 +2739,7 @@ def clm_power_and_frequency_test(
     data_dir=None,
     power_tgt_mw=None,
     serial_number="",
-    skip_initial_s=60,
+    skip_initial_s=120,
     note="",
     log=print,
     mux_dither=None,
@@ -2903,7 +2955,11 @@ def _wait_temp_settled(
 
 
 def _temperature_targets(t_center, t_span, t_step):
-    """Temperatures from center-span through center+span, on t_step, not past the end."""
+    """Temperatures from center-span through center+span.
+
+    Interior points stay on t_step. The upper end is included when the step
+    does not land on it.
+    """
     if t_step <= 0:
         raise ValueError("t_step must be positive")
     if t_span < 0:
@@ -2911,14 +2967,21 @@ def _temperature_targets(t_center, t_span, t_step):
     start = float(t_center) - float(t_span)
     stop = float(t_center) + float(t_span)
     raw = np.round(np.arange(start, stop + float(t_step) / 2.0, float(t_step)), 6)
-    return [float(value) for value in raw if float(value) <= stop + 1e-6]
+    targets = [float(value) for value in raw if float(value) <= stop + 1e-6]
+    if not targets or targets[-1] < stop - 1e-6:
+        targets.append(float(np.round(stop, 6)))
+    return targets
 
 
 def _sample_temp_sweep(
     tile, osa, commanded_c, measured_c, et_s, idx_tile,
-    commanded_column, measured_column, trace="TRA",
+    commanded_column, measured_column, trace="TRA", log=print,
 ):
-    """One dwell: CLM channel power, aux power, and OSA peaks at this setpoint."""
+    """One dwell: CLM channel power, aux power, and OSA peaks at this setpoint.
+
+    When the OSA trace does not have exactly 16 peaks, the peak assignment is
+    not used. Every channel's OSA peak power is -99 dBm.
+    """
     clm = {
         "A": np.asarray(tile.read_optical_power_monitors(tile.Bank.BANK_A), dtype=float),
         "B": np.asarray(tile.read_optical_power_monitors(tile.Bank.BANK_B), dtype=float),
@@ -2937,8 +3000,17 @@ def _sample_temp_sweep(
     osa.sweep_done = False
     osa.single_sweep()
     wavelength_nm, power_dbm = osa.get_data()
-    _peak_wavelength, peak_power = _strongest_peaks(wavelength_nm, power_dbm, count=16)
-    osa_power = {"A": peak_power[0:16:2], "B": peak_power[1:16:2]}
+    _peak_wavelength, peak_power = _strongest_peaks(
+        wavelength_nm, power_dbm, count=16, require_exact=True
+    )
+    if peak_power is None:
+        log(
+            f"WARNING: OSA did not detect 16 peaks at {commanded_column} "
+            f"{float(commanded_c):.3f} C. OSA peak power set to -99 dBm."
+        )
+        osa_power = {"A": np.full(8, -99.0), "B": np.full(8, -99.0)}
+    else:
+        osa_power = {"A": peak_power[0:16:2], "B": peak_power[1:16:2]}
     stamp = _now()
     rows = []
     for bank in ("A", "B"):
@@ -3075,6 +3147,7 @@ def _run_setpoint_sweep(
                 commanded_column,
                 measured_column,
                 trace=trace,
+                log=log,
             )
             frames.append(pd.DataFrame(rows))
             log(f"{name} {commanded:.3f} C, measured {measured:.3f} C, et_s={et_s}")
@@ -3105,7 +3178,7 @@ def clm_t_mux_sweep(
     tb=None,
     tile_index=None,
     t_center=50,
-    t_span=11,
+    t_span=10,
     t_step=1.5,
     settle_tolerance_c=0.25,
     settle_timeout_s=30,
@@ -3121,9 +3194,9 @@ def clm_t_mux_sweep(
 ):
     """Sweep T_MUX from center-span to center+span in auto current control.
 
-    Points stay on t_step and do not pass the upper end. Stabilization gains
-    and dither amplitude are left unchanged. Afterwards T_MUX returns to 50 C
-    and T_PIC returns to the setpoint read before the sweep.
+    Points run from 40 C to 60 C. Steps are 1.5 C, and 60 C is included.
+    Stabilization gains and dither amplitude are left unchanged. Afterwards
+    T_MUX returns to 50 C and T_PIC returns to the setpoint read before the sweep.
     """
     def targets_for(_tile):
         return _temperature_targets(t_center, t_span, t_step)
@@ -3322,6 +3395,41 @@ def _ask_per_fibers_dual():
         root.destroy()
 
 
+def _active_clm_fault_text(tile):
+    """Fault text, or '' when the module, custom cause, and every lane are clear."""
+    parts = []
+    state = tile.read_state()
+    if getattr(state, "name", "") == "MODULE_FAULT":
+        parts.append(f"state {state.name}")
+    module_fault = tile.read_fault()
+    if int(module_fault) != 0:
+        parts.append(f"module {module_fault.name}")
+    custom = tile.read_custom_fault()
+    if int(custom) != 0:
+        parts.append(f"custom {custom.name}")
+    for bank in tile.Bank:
+        for ch, fault in enumerate(tile.read_lane_faults(bank)):
+            if int(fault) != 0:
+                parts.append(f"lane {bank.name} ch{ch} {fault.name}")
+    return "; ".join(parts)
+
+
+def _log_clm_fault_if_present(tile, log, where, last_text):
+    """Log when a fault is present. A clear tile logs nothing.
+
+    Returns the text just seen so the same fault is not logged again until it
+    changes. A failed read is logged once; it is not treated as a clear tile.
+    """
+    try:
+        text = _active_clm_fault_text(tile)
+    except Exception as exc:
+        text = f"fault read failed: {exc}"
+    if not text or text == last_text:
+        return last_text
+    log(f"CLM fault {where}: {text}")
+    return text
+
+
 def per_over_temp_3_dual_meter(
     tile,
     tec_arroyo,
@@ -3397,9 +3505,14 @@ def per_over_temp_3_dual_meter(
                 per_meter.start()
                 per_meter_er100.start()
                 started = True
+            fault_text = _log_clm_fault_if_present(
+                tile, log, f"ch={channel}", ""
+            )
             ramp_mark = time.monotonic()
             t_tec = time.time()
             next_write = ramp_mark
+            next_fault_check = ramp_mark + 30.0
+            checked_quiet = False
             commanded = float(ramp_start)
             while True:
                 elapsed = time.monotonic() - ramp_mark
@@ -3418,6 +3531,17 @@ def per_over_temp_3_dual_meter(
                 readings_a, readings_b = _collect_er_both(
                     per_meter, per_meter_er100, slice_s
                 )
+                no_samples = not readings_a and not readings_b
+                if not no_samples:
+                    checked_quiet = False
+                due = time.monotonic() >= next_fault_check
+                if due or (no_samples and not checked_quiet):
+                    fault_text = _log_clm_fault_if_present(
+                        tile, log, f"ch={channel}", fault_text
+                    )
+                    checked_quiet = no_samples
+                    if due:
+                        next_fault_check = time.monotonic() + 30.0
                 now = time.time()
                 tec_state = read_tec_state_arroyo(tec_arroyo)
                 rows = []

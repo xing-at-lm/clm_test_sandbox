@@ -14,8 +14,11 @@ from pathlib import Path
 import numpy as np
 
 _TLS_CAL_DIR = Path(r"C:\Users\MountainViewLabUser\gitrepos\optical power calibration")
-_TLS_WHITE_RED = _TLS_CAL_DIR / "2_by_2_insertion_loss_white_to_red_OSA.csv"
-_TLS_BLUE_RED = _TLS_CAL_DIR / "2_by_2_insertion_loss_blue_to_red_OSA.csv"
+#_TLS_WHITE_RED = _TLS_CAL_DIR / "2_by_2_insertion_loss_white_to_red_OSA.csv"
+#_TLS_BLUE_RED = _TLS_CAL_DIR / "2_by_2_insertion_loss_blue_to_red_OSA.csv"
+# 2x2 coupler used in reverse, so the call file changes'
+_TLS_WHITE_RED = _TLS_CAL_DIR / "2_by_2_insertion_loss_white_to_blue_OSA.csv"
+_TLS_BLUE_RED = _TLS_CAL_DIR / "2_by_2_insertion_loss_red_to_blue_OSA.csv"
 _TLS_FLAT_DB = 3.5
 _tls_tables: dict[str, tuple[np.ndarray, np.ndarray]] | None = None
 
