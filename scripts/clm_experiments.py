@@ -2115,6 +2115,8 @@ def prepare_tile_mission(tb, tile, cfg, tile_index=None, settle_s=30, log=print,
         tile = tb.module.packages[0].tiles[int(tile_index)]
         mca.initialize_tile(tb, tile=tile, software_reset=False)
 
+    tile.write_mask_optical_fault_passive(True)
+    tile.write_mask_optical_fault_active(True)
     apply_control_config(tile, **cfg["control"])
     time.sleep(0.2)
     if t_mux_c is not None:

@@ -1086,6 +1086,10 @@ class ClmAcceptanceTestGui(tk.Tk):
                     if test.run is None:
                         self.session.log(f"{test.label}: no runner registered")
                     else:
+                        tile = _tile_from_session(self.session, idx)
+                        if tile is not None:
+                            tile.write_mask_optical_fault_passive(True)
+                            tile.write_mask_optical_fault_active(True)
                         test.run(self.session, tile_meta)
                     ran_any = True
                     elapsed = time.perf_counter() - test_t0
