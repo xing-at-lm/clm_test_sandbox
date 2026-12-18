@@ -110,6 +110,8 @@ def run_fw_upgrade(session: "StationSession", meta: "DutMeta") -> None:
         tile = tb.module.packages[0].tiles[idx]
         if tile is None:
             raise RuntimeError(f"Tile {idx} not present after firmware update.")
+        tile.write_mask_optical_fault_passive(True)
+        tile.write_mask_optical_fault_active(True)
         fw_ver = tile.read_fw_version()
         session.log(f"FW upgrade tile {idx} finished: {fw_path} (fw={fw_ver})")
 
@@ -133,6 +135,8 @@ def run_tap_ratio_cal_osa(session: "StationSession", meta: "DutMeta") -> None:
     total_rows = 0
     for idx in meta.tile_indexes:
         tile = _tile_from_session(session, idx)
+        tile.write_mask_optical_fault_passive(True)
+        tile.write_mask_optical_fault_active(True)
         for stage in ("rough", "fine"):
             session.log(f"Tap ratio OSA cal tile {idx}, {stage} pass ...")
             summary = clm_exp.clm_tap_ratio_cal_osa(
